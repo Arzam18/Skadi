@@ -1,0 +1,57 @@
+name: build
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: msys2 {0}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: msys2/setup-msys2@v2
+        with:
+          msystem: UCRT64
+          update: true
+          install: >-
+            mingw-w64-ucrt-x86_64-gcc
+            mingw-w64-ucrt-x86_64-cmake
+            mingw-w64-ucrt-x86_64-ninja
+            mingw-w64-ucrt-x86_64-python
+      - run: cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DSKADI_ARCH=x86-64-v2
+      - run: cmake --build build
+      - run: ctest --test-dir build --output-on-failure
+      - run: cmake -S . -B build_avx2 -G Ninja -DCMAKE_BUILD_TYPE=Release -DSKADI_ARCH=x86-64-v3 -DBUILD_TESTING=OFF
+      - run: cmake --build build_avx2
+      - run: |
+          v=$(cat build/version.txt)
+          mkdir out
+          cp build/Skadi_$v.exe out/Skadi_${v}_x64.exe
+          cp build_avx2/Skadi_$v.exe out/Skadi_${v}_x64_avx2.exe
+      - uses: actions/upload-artifact@v4
+        with:
+          name: skadi-windows
+          path: out/*.exe
+
+  linux:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DSKADI_ARCH=x86-64-v2 -DCMAKE_EXE_LINKER_FLAGS=-static
+      - run: cmake --build build --parallel
+      - run: ctest --test-dir build --output-on-failure
+      - run: cmake -S . -B build_avx2 -DCMAKE_BUILD_TYPE=Release -DSKADI_ARCH=x86-64-v3 -DCMAKE_EXE_LINKER_FLAGS=-static -DBUILD_TESTING=OFF
+      - run: cmake --build build_avx2 --parallel
+      - run: |
+          v=$(cat build/version.txt)
+          mkdir out
+          cp build/Skadi_$v out/Skadi_${v}_linux_x64
+          cp build_avx2/Skadi_$v out/Skadi_${v}_linux_x64_avx2
+      - uses: actions/upload-artifact@v4
+        with:
+          name: skadi-linux
+          path: out/*
