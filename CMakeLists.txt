@@ -8,11 +8,21 @@ if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
     set(CMAKE_BUILD_TYPE Release)
 endif()
 
-# The processor the engine is built for. x86-64-v2 runs on every 64-bit PC since about 2009. The network code also has an AVX2
-# version, which is chosen when the program starts. "native" also works. Empty = the compiler's own choice.
+# Architecture-specific NNUE targets. AArch64 has Advanced SIMD (NEON) as a baseline
+# requirement, and Skadi contains a dedicated intrinsic implementation for it.
+# The x86 AVX2 implementation remains runtime-dispatched.
 if(CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|AMD64|amd64")
     set(SKADI_DEFAULT_ARCH "x86-64-v2")
+elseif(CMAKE_SYSTEM_PROCESSOR MATCHES "aarch64|arm64|ARM64")
+    set(SKADI_DEFAULT_ARCH "armv8-a+simd")
 endif()
+
+option(SKADI_REQUIRE_NEON "Fail the build unless the AArch64 NEON NNUE backend is compiled" OFF)
+if(ANDROID AND (ANDROID_ABI STREQUAL "arm64-v8a" OR CMAKE_ANDROID_ARCH_ABI STREQUAL "arm64-v8a"))
+    set(SKADI_REQUIRE_NEON ON CACHE BOOL "Fail the build unless the AArch64 NEON NNUE backend is compiled" FORCE)
+    set(SKADI_DEFAULT_ARCH "armv8-a+simd")
+endif()
+
 set(SKADI_ARCH "${SKADI_DEFAULT_ARCH}" CACHE STRING "Value of -march (empty = none)")
 if(NOT MSVC AND SKADI_ARCH)
     add_compile_options(-march=${SKADI_ARCH})
@@ -68,6 +78,9 @@ add_library(skadi_core STATIC
     ${CMAKE_CURRENT_BINARY_DIR}/generated/embedded_net.cpp)
 target_include_directories(skadi_core PUBLIC include)
 target_link_libraries(skadi_core PUBLIC Threads::Threads)
+if(SKADI_REQUIRE_NEON)
+    target_compile_definitions(skadi_core PRIVATE SKADI_REQUIRE_NEON=1)
+endif()
 if(NOT MSVC)
     target_compile_options(skadi_core PRIVATE -Wall -Wextra)
 endif()
