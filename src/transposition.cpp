@@ -17,11 +17,20 @@
 namespace skadi {
 namespace {
 std::uint64_t load(const std::uint64_t& word) {
-    // libc++ has no atomic_ref to a const type.
+#if defined(__clang__) || defined(__GNUC__)
+    // Use compiler atomics on Clang/GCC. Some Android NDK libc++ versions
+    // do not expose std::atomic_ref even when compiling as C++20.
+    return __atomic_load_n(&word, __ATOMIC_RELAXED);
+#else
     return std::atomic_ref<std::uint64_t>(const_cast<std::uint64_t&>(word)).load(std::memory_order_relaxed);
+#endif
 }
 void save(std::uint64_t& word, std::uint64_t value) {
+#if defined(__clang__) || defined(__GNUC__)
+    __atomic_store_n(&word, value, __ATOMIC_RELAXED);
+#else
     std::atomic_ref<std::uint64_t>(word).store(value, std::memory_order_relaxed);
+#endif
 }
 } // namespace
 
