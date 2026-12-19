@@ -175,6 +175,9 @@ void test_see() {
 // ----- The network -----
 void test_network() {
     nnue::load_embedded();
+#if defined(__aarch64__)
+    check(std::string(nnue::simd_backend()) == "ARM NEON", "AArch64 must use the ARM NEON NNUE backend");
+#endif
     const bool fast = nnue::use_avx2(true);
     random_games(40, 160, [&](Position& p) {
         const int reference = nnue::raw_output(p, true);
