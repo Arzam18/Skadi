@@ -9,6 +9,17 @@
 #include <stdexcept>
 #include <vector>
 
+// AArch64 requires Advanced SIMD (NEON). This is a real intrinsic backend, not
+// merely compiler auto-vectorisation of the scalar implementation.
+#if defined(__aarch64__)
+#include <arm_neon.h>
+#define SKADI_NEON 1
+#endif
+
+#if defined(SKADI_REQUIRE_NEON) && !defined(SKADI_NEON)
+#error "This Android ARM64 build requires Skadi's NEON NNUE backend"
+#endif
+
 #if defined(__SSSE3__)
 #include <tmmintrin.h>
 #endif
@@ -127,7 +138,15 @@ void compute(const Position& p, Color view, bool mirror, Half& out) {
         for (int t = PAWN; t <= KING; ++t)
             for (Bitboard b = p.pieces(static_cast<Color>(c), static_cast<PieceType>(t)); b; b &= b - 1) {
                 const std::int16_t* col = g_net->column(c == WHITE ? t : -t, std::countr_zero(b), view, mirror);
+#if defined(SKADI_NEON)
+                for (int i = 0; i < H; i += 8) {
+                    const int16x8_t a = vld1q_s16(out.data() + i);
+                    const int16x8_t w = vld1q_s16(col + i);
+                    vst1q_s16(out.data() + i, vaddq_s16(a, w));
+                }
+#else
                 for (int i = 0; i < H; ++i) out[i] = static_cast<std::int16_t>(out[i] + col[i]);
+#endif
             }
 }
 
@@ -142,10 +161,18 @@ void update(const FeatureDelta& delta, const Half& from, Half& to, Color view, b
     for (int k = 0; k < delta.count; ++k) {
         const FeatureChange& change = delta.changes[static_cast<std::size_t>(k)];
         const std::int16_t* col = g_net->column(change.piece, change.square, view, mirror);
+#if defined(SKADI_NEON)
+        for (int i = 0; i < H; i += 8) {
+            const int16x8_t a = vld1q_s16(source + i);
+            const int16x8_t w = vld1q_s16(col + i);
+            vst1q_s16(to.data() + i, change.added ? vaddq_s16(a, w) : vsubq_s16(a, w));
+        }
+#else
         if (change.added)
             for (int i = 0; i < H; ++i) to[i] = static_cast<std::int16_t>(source[i] + col[i]);
         else
             for (int i = 0; i < H; ++i) to[i] = static_cast<std::int16_t>(source[i] - col[i]);
+#endif
         source = to.data();
     }
 }
@@ -200,15 +227,43 @@ const Accumulator& current_accumulator(const Position& p) {
 // ----- The other layers -----
 // With a = clamp(sum, 0, 255), the first layer's outputs are u = a * a / 512, one byte each (0 .. 127).
 void activate(const Half& in, std::uint8_t* out) {
+#if defined(SKADI_NEON)
+    const int16x8_t zero = vdupq_n_s16(0);
+    const int16x8_t top = vdupq_n_s16(QA);
+    for (int i = 0; i < H; i += 8) {
+        int16x8_t x = vld1q_s16(in.data() + i);
+        x = vminq_s16(vmaxq_s16(x, zero), top);
+        const uint16x8_t square = vmulq_u16(vreinterpretq_u16_s16(x), vreinterpretq_u16_s16(x));
+        const uint16x8_t scaled = vshrq_n_u16(square, 9);
+        vst1_u8(out + i, vmovn_u16(scaled));
+    }
+#else
     for (int i = 0; i < H; ++i) {
         const int a = std::clamp<int>(in[static_cast<std::size_t>(i)], 0, QA);
         out[i] = static_cast<std::uint8_t>((a * a) >> 9);
     }
+#endif
 }
 
 // Four rows of the second layer at once: out[r] = sum of u[i] * w[r][i]. Exact integer sums.
 void dot_four_rows(const std::uint8_t* u, const std::int8_t* w, std::int32_t* out) {
-#if defined(__SSSE3__)
+#if defined(SKADI_NEON)
+    // u is in 0..127, so reinterpretation as signed bytes is exact. Widen
+    // products to int16, pairwise widen/accumulate to int32, then reduce.
+    for (int r = 0; r < 4; ++r) {
+        int32x4_t sum = vdupq_n_s32(0);
+        const std::int8_t* row = w + r * 2 * H;
+        for (int i = 0; i < 2 * H; i += 16) {
+            const int8x8_t a0 = vreinterpret_s8_u8(vld1_u8(u + i));
+            const int8x8_t a1 = vreinterpret_s8_u8(vld1_u8(u + i + 8));
+            const int8x8_t b0 = vld1_s8(row + i);
+            const int8x8_t b1 = vld1_s8(row + i + 8);
+            sum = vpadalq_s16(sum, vmull_s8(a0, b0));
+            sum = vpadalq_s16(sum, vmull_s8(a1, b1));
+        }
+        out[r] = vaddvq_s32(sum);
+    }
+#elif defined(__SSSE3__)
     __m128i sum[4] = {_mm_setzero_si128(), _mm_setzero_si128(), _mm_setzero_si128(), _mm_setzero_si128()};
     const __m128i ones = _mm_set1_epi16(1);
     for (int i = 0; i < 2 * H; i += 16) {
@@ -270,19 +325,62 @@ int output(const Half& own, const Half& rival, int bucket) {
     alignas(64) std::array<std::uint8_t, 2 * H> u;
     alignas(64) std::array<std::int32_t, L1> sum;
     const std::int8_t* rows = &net.w1[b * L1 * 2 * H];
-#if defined(SKADI_AVX2)
+#if defined(SKADI_NEON)
+    // On AArch64 the NNUE path is always NEON: there is no runtime scalar
+    // selection or feature probe because Advanced SIMD is mandatory.
+    activate(own, u.data());
+    activate(rival, u.data() + H);
+    for (std::size_t j = 0; j < L1; j += 4) dot_four_rows(u.data(), rows + j * 2 * H, &sum[j]);
+#elif defined(SKADI_AVX2)
     if (g_avx2) {
         activate_avx2(own, u.data());
         activate_avx2(rival, u.data() + H);
         for (std::size_t j = 0; j < L1; j += 4) dot_four_rows_avx2(u.data(), rows + j * 2 * H, &sum[j]);
-    } else
-#endif
-    {
+    } else {
         activate(own, u.data());
         activate(rival, u.data() + H);
         for (std::size_t j = 0; j < L1; j += 4) dot_four_rows(u.data(), rows + j * 2 * H, &sum[j]);
     }
+#else
+    activate(own, u.data());
+    activate(rival, u.data() + H);
+    for (std::size_t j = 0; j < L1; j += 4) dot_four_rows(u.data(), rows + j * 2 * H, &sum[j]);
+#endif
     constexpr float unit = 512.0f / (255.0f * 255.0f * static_cast<float>(QB));
+#if defined(SKADI_NEON)
+    // Vectorize the float layers too. Each output lane still accumulates the
+    // 16 hidden neurons in the same order as the reference implementation.
+    float32x4_t yv[L2 / 4];
+    for (std::size_t k = 0; k < L2; k += 4)
+        yv[k / 4] = vld1q_f32(&net.b2[b * L2 + k]);
+    const float32x4_t zero = vdupq_n_f32(0.0f);
+    const float32x4_t one = vdupq_n_f32(1.0f);
+    for (std::size_t j = 0; j < L1; j += 4) {
+        const int32x4_t integer_sum = vld1q_s32(sum.data() + j);
+        float32x4_t x = vaddq_f32(
+            vmulq_n_f32(vcvtq_f32_s32(integer_sum), unit),
+            vld1q_f32(&net.b1[b * L1 + j]));
+        x = vminq_f32(vmaxq_f32(x, zero), one);
+        const float32x4_t hidden = vmulq_f32(x, x);
+        alignas(16) float hidden_values[4];
+        vst1q_f32(hidden_values, hidden);
+        for (std::size_t lane = 0; lane < 4; ++lane) {
+            const float* w = &net.w2[(b * L1 + j + lane) * L2];
+            const float32x4_t hv = vdupq_n_f32(hidden_values[lane]);
+            for (std::size_t k = 0; k < L2; k += 4)
+                yv[k / 4] = vaddq_f32(yv[k / 4], vmulq_f32(vld1q_f32(w + k), hv));
+        }
+    }
+    alignas(16) float products[L2];
+    for (std::size_t k = 0; k < L2; k += 4) {
+        const float32x4_t x = vminq_f32(vmaxq_f32(yv[k / 4], zero), one);
+        const float32x4_t square = vmulq_f32(x, x);
+        const float32x4_t weighted = vmulq_f32(vld1q_f32(&net.w3[b * L2 + k]), square);
+        vst1q_f32(products + k, weighted);
+    }
+    float out = net.b3[b];
+    for (std::size_t k = 0; k < L2; ++k) out += products[k];
+#else
     alignas(64) std::array<float, L2> y;
     for (std::size_t k = 0; k < L2; ++k) y[k] = net.b2[b * L2 + k];
     for (std::size_t j = 0; j < L1; ++j) {
@@ -296,6 +394,7 @@ int output(const Half& own, const Half& rival, int bucket) {
         const float x = std::clamp(y[k], 0.0f, 1.0f);
         out += net.w3[b * L2 + k] * (x * x);
     }
+#endif
     return static_cast<int>(out * static_cast<float>(OUTPUT_SCALE));
 }
 } // namespace
@@ -322,6 +421,18 @@ int raw_output(const Position& p, bool from_scratch) {
 }
 
 int evaluate(const Position& p) { return std::clamp(raw_output(p, false) * SCALE_PERCENT / 100, -20000, 20000); }
+
+const char* simd_backend() {
+#if defined(SKADI_NEON)
+    return "ARM NEON";
+#elif defined(SKADI_AVX2)
+    return g_avx2 ? "AVX2" : "SSSE3";
+#elif defined(__SSSE3__)
+    return "SSSE3";
+#else
+    return "scalar";
+#endif
+}
 
 bool use_avx2(bool on) {
 #if defined(SKADI_AVX2)
