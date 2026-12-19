@@ -31,4 +31,7 @@ int raw_output(const Position& p, bool from_scratch);
 // Turns the AVX2 code on or off (the numbers are the same). Returns whether it is in use. For tests.
 bool use_avx2(bool on);
 
+// The compile-time-selected NNUE SIMD backend. Android AArch64 builds must report "ARM NEON".
+const char* simd_backend();
+
 } // namespace skadi::nnue
