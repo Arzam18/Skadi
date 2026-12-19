@@ -26,10 +26,10 @@ jobs:
 
       - name: Configure native AArch64 NEON build
         run: |
-          cmake -S . -B build-neon-native -G Ninja \\
-            -DCMAKE_BUILD_TYPE=Release \\
-            -DSKADI_ARCH=armv8-a+simd \\
-            -DSKADI_REQUIRE_NEON=ON \\
+          cmake -S . -B build-neon-native -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DSKADI_ARCH=armv8-a+simd \
+            -DSKADI_REQUIRE_NEON=ON \
             -DBUILD_TESTING=ON
 
       - name: Build
@@ -38,7 +38,7 @@ jobs:
       - name: Test
         run: |
           ctest --test-dir build-neon-native --output-on-failure
-          printf 'uci\\nquit\\n' | build-neon-native/Skadi_1.0.0 | tee uci-neon.txt
+          printf 'uci\nquit\n' | build-neon-native/Skadi_1.0.0 | tee uci-neon.txt
           grep -F "info string NNUE SIMD backend ARM NEON" uci-neon.txt
 
   android-arm64:
@@ -71,14 +71,14 @@ jobs:
           ANDROID_NDK_HOME: ${{ steps.setup-ndk.outputs.ndk-path }}
         run: |
           set -euo pipefail
-          cmake -S . -B build-android-arm64 -G Ninja \\
-            -DCMAKE_TOOLCHAIN_FILE="$ANDROID_NDK_HOME/build/cmake/android.toolchain.cmake" \\
-            -DANDROID_ABI=arm64-v8a \\
-            -DANDROID_PLATFORM=android-24 \\
-            -DANDROID_STL=c++_static \\
-            -DCMAKE_BUILD_TYPE=Release \\
-            -DSKADI_ARCH=armv8-a+simd \\
-            -DSKADI_REQUIRE_NEON=ON \\
+          cmake -S . -B build-android-arm64 -G Ninja \
+            -DCMAKE_TOOLCHAIN_FILE="$ANDROID_NDK_HOME/build/cmake/android.toolchain.cmake" \
+            -DANDROID_ABI=arm64-v8a \
+            -DANDROID_PLATFORM=android-24 \
+            -DANDROID_STL=c++_static \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DSKADI_ARCH=armv8-a+simd \
+            -DSKADI_REQUIRE_NEON=ON \
             -DBUILD_TESTING=OFF
 
       - name: Build Android engine
