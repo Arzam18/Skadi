@@ -1,0 +1,126 @@
+name: Skadi Android ARM64 NEON
+
+on:
+  push:
+    branches: ["**"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  # Run the engine's complete test suite on a real AArch64 Linux runner.
+  # This verifies the NEON math at runtime, not merely that the NDK compiles it.
+  neon-tests:
+    name: AArch64 NEON runtime tests
+    runs-on: ubuntu-24.04-arm
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install build tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y cmake ninja-build
+
+      - name: Configure native AArch64 NEON build
+        run: |
+          cmake -S . -B build-neon-native -G Ninja \\
+            -DCMAKE_BUILD_TYPE=Release \\
+            -DSKADI_ARCH=armv8-a+simd \\
+            -DSKADI_REQUIRE_NEON=ON \\
+            -DBUILD_TESTING=ON
+
+      - name: Build
+        run: cmake --build build-neon-native --parallel 2
+
+      - name: Test
+        run: |
+          ctest --test-dir build-neon-native --output-on-failure
+          printf 'uci\\nquit\\n' | build-neon-native/Skadi_1.0.0 | tee uci-neon.txt
+          grep -F "info string NNUE SIMD backend ARM NEON" uci-neon.txt
+
+  android-arm64:
+    name: Android ARM64 NEON API 24
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Ninja
+        run: sudo apt-get update && sudo apt-get install -y ninja-build
+
+      - name: Set up Android NDK r27c
+        id: setup-ndk
+        uses: nttld/setup-ndk@v1
+        with:
+          ndk-version: r27c
+          add-to-path: false
+
+      - name: Verify NDK
+        env:
+          ANDROID_NDK_HOME: ${{ steps.setup-ndk.outputs.ndk-path }}
+        run: |
+          set -euo pipefail
+          test -x "$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android24-clang++"
+          grep -F "Pkg.Revision = 27.2.12479018" "$ANDROID_NDK_HOME/source.properties"
+
+      - name: Configure Android ARM64
+        env:
+          ANDROID_NDK_HOME: ${{ steps.setup-ndk.outputs.ndk-path }}
+        run: |
+          set -euo pipefail
+          cmake -S . -B build-android-arm64 -G Ninja \\
+            -DCMAKE_TOOLCHAIN_FILE="$ANDROID_NDK_HOME/build/cmake/android.toolchain.cmake" \\
+            -DANDROID_ABI=arm64-v8a \\
+            -DANDROID_PLATFORM=android-24 \\
+            -DANDROID_STL=c++_static \\
+            -DCMAKE_BUILD_TYPE=Release \\
+            -DSKADI_ARCH=armv8-a+simd \\
+            -DSKADI_REQUIRE_NEON=ON \\
+            -DBUILD_TESTING=OFF
+
+      - name: Build Android engine
+        run: cmake --build build-android-arm64 --parallel 2
+
+      - name: Verify Android ELF and NEON backend marker
+        env:
+          ANDROID_NDK_HOME: ${{ steps.setup-ndk.outputs.ndk-path }}
+        run: |
+          set -euo pipefail
+          TOOL="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          ENGINE="build-android-arm64/Skadi_1.0.0"
+          test -x "$ENGINE"
+          "$TOOL/llvm-readelf" -h "$ENGINE" | grep -F "AArch64"
+          "$TOOL/llvm-readelf" -l "$ENGINE" | grep -F "/system/bin/linker64"
+          "$TOOL/llvm-nm" -C "$ENGINE" | grep -F "skadi::nnue::simd_backend"
+          strings "$ENGINE" | grep -Fx "ARM NEON"
+
+      - name: Package standalone UCI executable
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          cp build-android-arm64/Skadi_1.0.0 dist/Skadi_1.0.0_android_arm64_neon
+          cat > dist/README.txt <<'EOF'
+          Skadi 1.0.0 — Android ARM64 NEON
+          ABI: arm64-v8a
+          Minimum Android API: 24
+          NDK: r27c (27.2.12479018)
+          NNUE backend: native ARM NEON intrinsics
+          Network: embedded in the executable
+          UCI engine: standalone executable
+
+          The UCI "uci" response reports:
+          info string NNUE SIMD backend ARM NEON
+          EOF
+          cd dist
+          zip -9 ../Skadi-Android-ARM64-NEON.zip Skadi_1.0.0_android_arm64_neon README.txt
+
+      - name: Upload Android artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Skadi-Android-ARM64-NEON
+          path: Skadi-Android-ARM64-NEON.zip
+          if-no-files-found: error
+          retention-days: 30
